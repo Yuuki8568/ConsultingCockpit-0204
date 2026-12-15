@@ -1,0 +1,89 @@
+# Managed by Codex quality-gate. No deployment credentials required.
+name: Codex quality gate
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: codex-quality-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  guard:
+    name: Codex / test inventory
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check changes and detect removed regression tests
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess
+          def git(*args):
+              return subprocess.check_output(['git', *args])
+          base = os.environ.get('BASE_SHA')
+          if not base or not base.strip('0'):
+              base = 'HEAD^' if git('rev-list', '--parents', '-n', '1', 'HEAD').split()[1:] else 'HEAD'
+          def inventory(ref):
+              files = git('ls-tree', '-rz', '--name-only', ref).decode('utf-8', 'surrogateescape').split('\0')
+              return {f for f in files if 'node_modules/' not in f and
+                      re.search(r'(?:_test\.rb|_spec\.rb|(?:^|/)test_[^/]+\.py|_test\.(py|go)|\.(test|spec)\.[cm]?[jt]sx?)$', f)}
+          old, new = inventory(base), inventory('HEAD')
+          print(f'Regression test files: {len(old)} before, {len(new)} now')
+          if old - new:
+              for path in sorted(old - new):
+                  print('Removed test path:', ascii(path))
+              raise SystemExit('Test files disappeared. Verify replacements and update the inventory policy explicitly.')
+          if not new:
+              print('::warning::No recognized test files. This inventory is not a functional test.')
+          PY
+  verify:
+    name: Codex / verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TURBO_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: '1.3.14'
+      - run: bun install --frozen-lockfile
+      - name: Check lint, types, tests and build
+        shell: bash
+        run: |
+          set -euo pipefail
+          failed=0
+          bun run lint || failed=1
+          bun run typecheck || failed=1
+          if git ls-files 'packages/*' | grep -E '\.(test|spec)\.[jt]sx?$' > /dev/null; then
+            bun test || failed=1
+          else
+            echo '::warning::No package test suite found. Lint, type and build checks only.'
+          fi
+          bun run build || failed=1
+          exit "$failed"
+  required:
+    name: Codex / quality gate
+    if: always()
+    needs: [guard, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require all results
+        env:
+          INVENTORY: ${{ needs.guard.result }}
+          VERIFY: ${{ needs.verify.result }}
+        run: |
+          test "$INVENTORY" = success && test "$VERIFY" = success
