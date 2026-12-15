@@ -67,11 +67,33 @@ jobs:
           failed=0
           bun run lint || failed=1
           bun run typecheck || failed=1
-          if git ls-files 'packages/*' | grep -E '\.(test|spec)\.[jt]sx?$' > /dev/null; then
-            bun test || failed=1
-          else
-            echo '::warning::No package test suite found. Lint, type and build checks only.'
-          fi
+          python3 - <<'PY' || failed=1
+          import os, pathlib, re, subprocess, tempfile, xml.etree.ElementTree as ET
+          from collections import Counter
+          tracked = subprocess.check_output(['git', 'ls-files', '-z']).decode().split('\0')
+          suites = [f for f in tracked if 'node_modules/' not in f and
+                    re.search(r'[._](?:test|spec)\.[cm]?[jt]sx?$', f)]
+          minimum = 0
+          if not suites and not minimum:
+              print('::warning::No tracked Bun tests. Lint, types and build only.')
+              raise SystemExit(0)
+          if not suites:
+              raise SystemExit('Expected Bun tests are missing')
+          with tempfile.TemporaryDirectory() as temp:
+              report = pathlib.Path(temp, 'tests.xml')
+              subprocess.run(['bun', 'test', '--reporter=junit', '--reporter-outfile='+str(report),
+                              *['./'+f for f in suites]], check=True)
+              root = ET.parse(report).getroot()
+              cases = root.findall('.//testcase')
+              counts = Counter(c.get('file', '').removeprefix('./') for c in cases)
+              if set(counts) != set(suites) or len(cases) < max(minimum, 1):
+                  raise SystemExit('Some test suites or cases did not run')
+              if any(c.find(t) is not None for c in cases for t in ['skipped','error','failure']):
+                  raise SystemExit('Some cases were skipped or failed')
+              if minimum and any(int(c.get('assertions', '0')) == 0 for c in cases):
+                  raise SystemExit('Expected assertions in each case')
+              print('Verified', len(cases), 'Bun tests across', len(suites), 'files')
+          PY
           bun run build || failed=1
           exit "$failed"
   required:
